@@ -5,8 +5,9 @@
   ros2 run xtdrone_py yolo_detection typhoon_h480 0                  # darknet_ros (YOLO) -> vision_msgs
   ros2 run xtdrone_py yolo_human_tracking typhoon_h480 0             # control/yolo_human_tracking.py
 
-yolo_detection runs YOLOv4-tiny (COCO, the Darknet network family of darknet_ros) with OpenCV's DNN
-module on the CPU: no darknet build, no GPU. Weights: ~/.cache/xtdrone/yolo (downloaded on first use,
+yolo_detection runs YOLOv4-tiny (COCO, the Darknet network family of darknet_ros) without a darknet
+build: on an NVIDIA GPU with PyTorch (yolo_torch.py, scripts/install_yolo_gpu.sh) if available, else with
+OpenCV's DNN module on the CPU. Weights: ~/.cache/xtdrone/yolo (downloaded on first use,
 or --weights/--cfg). Detections: /<v>/detections (vision_msgs/Detection2DArray, class names from
 coco.names, e.g. "person"), annotated image /<v>/detections/image.
 """
@@ -24,6 +25,7 @@ from std_msgs.msg import Float64, String
 from vision_msgs.msg import Detection2D, Detection2DArray, ObjectHypothesisWithPose
 
 from xtdrone_py.common import run
+from xtdrone_py.yolo_torch import Darknet, torch_cuda
 
 try:
     import cv2
@@ -64,18 +66,73 @@ def pitch_of(q):
 class Yolo:
     """YOLOv4-tiny on a BGR image: list of (class_name, score, x_min, y_min, x_max, y_max)."""
 
+    # Search for a lost person: a WINDOW px square around the last seen one, rotated by ANGLES (deg), for up
+    # to MEMORY images. From a drone looking down with a wide-angle camera a person off-center leans by
+    # 30-60 deg and YOLO misses them: on the turn of the outdoor1 pedestrian the full image missed them in
+    # 6 saved frames that showed them, the rotated window found them in 5. Rotating the whole image instead
+    # was slower and reported a far-off look-alike, which the drone then flew to.
+    WINDOW, ANGLES, MEMORY, NEAR_SIZE = 224, (45, -45), 10, (416, 416)
+
     def __init__(self, cfg, weights, names, conf=0.4, nms=0.4, size=(960, 544)):
-        self.net = cv2.dnn.readNetFromDarknet(cfg, weights)
-        self.model = cv2.dnn_DetectionModel(self.net)
         # Network input. The typhoon's gimbal camera is 640 x 360 with a 115 deg field of view: a pedestrian
         # 10 m away is about 45 px tall, too small for YOLOv4-tiny at the usual 416 x 416 (no detection);
-        # 960 x 544 (16:9, multiples of 32) finds it with score 0.95 in about 70 ms on the CPU.
-        self.model.setInputParams(size=tuple(size), scale=1 / 255.0, swapRB=True)
+        # 960 x 544 (16:9, multiples of 32) finds it with score 0.95.
+        self.model, self.near_model, self.device = self.load(cfg, weights, tuple(size))
         self.names = [n.strip() for n in open(names) if n.strip()]
         self.conf, self.nms = conf, nms
+        self.last, self.misses = None, 0  # center of the last person seen, images since
+
+    def load(self, cfg, weights, size):
+        """(model for the full image, model for the search window, device): on an NVIDIA GPU with PyTorch
+        (scripts/install_yolo_gpu.sh) if possible, else with OpenCV on the CPU."""
+        torch = torch_cuda()
+        if torch is not None:
+            try:
+                net = Darknet(torch, cfg, weights)
+                return net.detector(size), net.detector(self.NEAR_SIZE), torch.cuda.get_device_name(0)
+            except (ValueError, RuntimeError) as e:  # unsupported layer, out of GPU memory
+                print(f"YOLO on the GPU failed ({e}): using the CPU", flush=True)
+        models = []
+        for wh in (size, self.NEAR_SIZE):
+            model = cv2.dnn_DetectionModel(cv2.dnn.readNetFromDarknet(cfg, weights))
+            model.setInputParams(size=wh, scale=1 / 255.0, swapRB=True)
+            models.append(model)
+        return (*models, "CPU")
 
     def detect(self, bgr):
-        classes, scores, boxes = self.model.detect(bgr, self.conf, self.nms)
+        out = self.detect_upright(bgr)
+        person = next((d for d in out if d[0] == "person"), None)
+        if person is None and self.last is not None:
+            person = self.search(bgr, *self.last)
+            if person:
+                out.append(person)
+        if person:
+            self.last, self.misses = ((person[2] + person[4]) / 2, (person[3] + person[5]) / 2), 0
+        elif self.last is not None:
+            self.misses += 1
+            if self.misses >= self.MEMORY:
+                self.last = None
+        return out
+
+    def search(self, bgr, u, v):
+        """A person in a rotated window around (u, v), as a box in the full image, or None."""
+        side = self.WINDOW
+        for angle in self.ANGLES:
+            # rotate about (u, v) and move it to the window's center (black outside the image)
+            m = cv2.getRotationMatrix2D((u, v), angle, 1.0)
+            m[:, 2] += (side / 2 - u, side / 2 - v)
+            back = cv2.invertAffineTransform(m)
+            for name, score, x0, y0, x1, y1 in self.detect_upright(cv2.warpAffine(bgr, m, (side, side)), True):
+                if name == "person":
+                    # the box keeps its size; its center goes back to the full image
+                    cx, cy = back @ ((x0 + x1) / 2, (y0 + y1) / 2, 1)
+                    x, y = round(cx - (x1 - x0) / 2), round(cy - (y1 - y0) / 2)
+                    return (name, score, x, y, x + x1 - x0, y + y1 - y0)
+        return None
+
+    def detect_upright(self, bgr, near=False):
+        model = self.near_model if near else self.model
+        classes, scores, boxes = model.detect(bgr, self.conf, self.nms)
         out = []
         for c, s, (x, y, w, h) in zip(np.array(classes).ravel(), np.array(scores).ravel(), boxes):
             out.append((self.names[int(c)], float(s), int(x), int(y), int(x + w), int(y + h)))
@@ -96,7 +153,8 @@ class YoloDetection(Node):
         self.pub = self.create_publisher(Detection2DArray, f"/{n}/detections", 1)
         self.image_pub = self.create_publisher(Image, f"/{n}/detections/image", 1)
         self.create_timer(1.0 / rate, self.process)
-        print(f"{n}: YOLOv4-tiny on {CAMERA.get(vtype, 'camera/image_raw')}", flush=True)
+        print(f"{n}: YOLOv4-tiny on {CAMERA.get(vtype, 'camera/image_raw')}, running on {self.yolo.device}",
+              flush=True)
 
     def process(self):
         if self.image is None:
@@ -201,13 +259,20 @@ class GimbalControl(Node):
 
 
 class HumanTracking(Node):
-    """Image-based visual servoing towards the first "person" detection (yolo_human_tracking.py)."""
+    """Image-based visual servoing towards the first "person" detection (yolo_human_tracking.py).
+
+    Unlike the ROS 1 script, which slid sideways and kept its heading, the drone turns towards the
+    person and flies after them: after a corner it ends up behind them again, the view YOLO detects
+    best (seen from the side it lost the outdoor1 pedestrian)."""
 
     def __init__(self, vtype, vid, width=640, height=360, fx=205.46963709898583, fy=205.46963709898583):
         n = f"{vtype}_{vid}"
         super().__init__(f"yolo_human_tracking_{n}")
         self.u_center, self.v_center, self.fx, self.fy = width / 2, height / 2, fx, fy
         self.Kp_xy, self.Kp_z = 0.5, 1.0
+        # yaw rate (rad/s) per px of horizontal image error, its limit, and for how long (s) one detection
+        # may turn the drone: held until the 2 s hover it would swing far past the person
+        self.Kp_yaw, self.max_yaw_rate, self.yaw_time = 0.005, 0.6, 0.5
         self.height = None
         self.target_height = None
         self.theta = math.radians(60)
@@ -239,11 +304,11 @@ class HumanTracking(Node):
             z = self.height / math.sin(theta)
             u_ = d.bbox.center.position.x - self.u_center
             v_ = d.bbox.center.position.y - self.v_center
-            u_vel, v_vel = -self.Kp_xy * u_, -self.Kp_xy * v_
+            v_vel = -self.Kp_xy * v_
             x_vel = v_vel * z / (v_ * math.cos(theta) + self.fy * math.sin(theta))
-            y_vel = (z * u_vel - u_ * math.cos(theta) * x_vel) / self.fx
             self.twist = Twist()
-            self.twist.linear.x, self.twist.linear.y = x_vel, y_vel
+            self.twist.linear.x = x_vel
+            self.twist.angular.z = max(-self.max_yaw_rate, min(self.max_yaw_rate, -self.Kp_yaw * u_))
             self.twist.linear.z = self.Kp_z * (self.target_height - self.height)
             self.cmd = ""
             self.last_seen = self.get_clock().now()
@@ -251,9 +316,13 @@ class HumanTracking(Node):
             break
 
     def loop(self):
-        if self.last_seen is not None and (self.get_clock().now() - self.last_seen).nanoseconds > 2e9:
-            self.twist, self.cmd, self.last_seen = Twist(), "HOVER", None
-            print("HOVER", flush=True)
+        if self.last_seen is not None:
+            age = (self.get_clock().now() - self.last_seen).nanoseconds / 1e9
+            if age > 2.0:
+                self.twist, self.cmd, self.last_seen = Twist(), "HOVER", None
+                print("HOVER", flush=True)
+            elif age > self.yaw_time:
+                self.twist.angular.z = 0.0
         self.vel_pub.publish(self.twist)
         self.cmd_pub.publish(String(data=self.cmd))
         self.cmd = ""

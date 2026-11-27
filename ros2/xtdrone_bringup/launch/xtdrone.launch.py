@@ -74,8 +74,18 @@ def launch_setup(context):
         # Start the GUI after the vehicles are spawned: a GUI still waiting for its initial
         # world state misses entities created meanwhile and never shows them.
         gui_delay = 2.0 + 0.5 * len(vehicles) + 4.0
+        gui_cmd = ["gz", "sim", "-g", "-v", verbose]
+        if _arg(context, "gui_config"):
+            gui_cmd += ["--gui-config", str(Path(_arg(context, "gui_config")).expanduser())]
         actions.append(TimerAction(period=gui_delay, actions=[
-            ExecuteProcess(cmd=["gz", "sim", "-g", "-v", verbose], output="log", name="gz_gui")]))
+            ExecuteProcess(cmd=gui_cmd, output="log", name="gz_gui")]))
+        if _arg(context, "follow"):
+            track = (f'track_mode: FOLLOW, follow_target: {{name: "{_arg(context, "follow")}"}}, '
+                     'follow_offset: {x: -6, y: 0, z: 3}, follow_pgain: 1.0')
+            # ponytail: fixed 10 s for the GUI to load; the message is lost if it takes longer
+            actions.append(TimerAction(period=gui_delay + 10.0, actions=[ExecuteProcess(
+                cmd=["gz", "topic", "-t", "/gui/track", "-m", "gz.msgs.CameraTrack", "-p", track],
+                output="log", name="gz_follow")]))
     for o in objects:
         x, y, z, roll, pitch, yaw = o["pose"]
         actions.append(TimerAction(period=2.0, actions=[Node(
@@ -116,6 +126,10 @@ def generate_launch_description():
         DeclareLaunchArgument("vehicles", default_value="iris_stereo_camera",
                               description="Fleet spec, e.g. 'iris_stereo_camera*3,plane'."),
         DeclareLaunchArgument("gui", default_value="true", description="Start the Gazebo GUI."),
+        DeclareLaunchArgument("gui_config", default_value="",
+                              description="Gazebo GUI config file, instead of the world's <gui>."),
+        DeclareLaunchArgument("follow", default_value="",
+                              description="Model the GUI camera follows, e.g. typhoon_h480_0."),
         DeclareLaunchArgument("mavros", default_value="true", description="Start MAVROS 2 per vehicle."),
         DeclareLaunchArgument("bridge", default_value="true", description="Bridge sensors and ground truth."),
         DeclareLaunchArgument("communication", default_value="none",

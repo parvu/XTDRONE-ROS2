@@ -12,6 +12,9 @@ pedestrian until the drone is above 2 m and both yolo nodes run), and
    detections and for the actor to advance > 5 m (its start point is already in view, so a walker
    whose gate never opens must fail here, not pass on the stationary person);
 3. check that the typhoon moves (follows) while detections continue.
+
+By default no step has a time limit and the typhoon keeps tracking until Ctrl-C, then lands.
+--timed (the chapter tests) gives every step a limit and lands after the checks.
 """
 import math
 import os
@@ -25,6 +28,7 @@ from geometry_msgs.msg import Pose, Twist, Vector3
 from mavros_msgs.msg import HomePosition, State
 from nav_msgs.msg import Odometry
 from rclpy.qos import qos_profile_sensor_data
+from rclpy.signals import SignalHandlerOptions
 from std_msgs.msg import String
 from vision_msgs.msg import Detection2DArray
 
@@ -39,8 +43,11 @@ def main():
     import argparse
     ap = argparse.ArgumentParser()
     ap.add_argument("--altitude", type=float, default=5.0, help="hover height above the ground (m)")
+    ap.add_argument("--timed", action="store_true", help="limit every step and land after the checks")
     a = ap.parse_args()
-    rclpy.init()
+    limit = lambda s: s if a.timed else math.inf  # noqa: E731
+    # keep the context alive on Ctrl-C, so the landing command can still be sent
+    rclpy.init(signal_handler_options=SignalHandlerOptions.NO)
     n = rclpy.create_node("yolo_tracking_test")
     d = {"persons": 0, "frames": 0}
 
@@ -69,19 +76,20 @@ def main():
         return bool(cond and cond())
 
     ok = True
+    checked = False
     tracker = None
     try:
-        if not wait(240, lambda: d.get("st") and d["st"].connected and "home" in d and "gt" in d):
+        if not wait(limit(240), lambda: d.get("st") and d["st"].connected and "home" in d and "gt" in d):
             log("FAIL: typhoon not ready")
             return 1
         up = lambda: vel.publish(Twist(linear=Vector3(z=1.0)))  # noqa: E731
-        deadline = time.time() + 90
+        deadline = time.time() + limit(90)
         while time.time() < deadline and not d["st"].armed:
             cmd.publish(String(data="OFFBOARD"))
             wait(1, every=up)
             cmd.publish(String(data="ARM"))
             wait(2, lambda: d["st"].armed, every=up)
-        if not wait(90, lambda: d["gt"].z > a.altitude, every=up):
+        if not wait(limit(90), lambda: d["gt"].z > a.altitude, every=up):
             log("FAIL: takeoff")
             return 1
         cmd.publish(String(data="HOVER"))
@@ -92,7 +100,7 @@ def main():
         # y = 3 into view; requiring it to advance catches a walker that never starts, since its
         # start point (0, 3) is already in the camera view
         x0 = d.get("actor", 0.0)
-        seen = wait(150, lambda: d["persons"] >= 3 and d.get("actor", 0.0) - x0 > 5.0)
+        seen = wait(limit(150), lambda: d["persons"] >= 3 and d.get("actor", 0.0) - x0 > 5.0)
         log(f"{'ok  ' if seen else 'FAIL'} YOLO: person in {d['persons']} of {d['frames']} processed frames, "
             f"actor advanced {d.get('actor', 0.0) - x0:.1f} m")
         ok &= seen
@@ -105,6 +113,13 @@ def main():
             log(f"{'ok  ' if follow else 'FAIL'} tracking: typhoon moved {moved:.1f} m, person seen in "
                 f"{d['persons'] - p0} more frames")
             ok &= follow
+        checked = True
+        if not a.timed:
+            log("tracking until Ctrl-C")
+            wait(math.inf)
+    except KeyboardInterrupt:
+        log("stopped: landing")
+        ok &= checked  # stopped before the checks finished is not a pass
     finally:
         if tracker:
             os.killpg(tracker.pid, signal.SIGINT)

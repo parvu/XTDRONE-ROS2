@@ -214,7 +214,7 @@ for c in "${CASES[@]}"; do
         "sleep 20; ros2 run xtdrone_py get_local_pose iris 4" ;;
     ch23)  # YOLO (OpenCV DNN, YOLOv4-tiny) finds the walking pedestrian of outdoor1 in the typhoon's gimbal camera
       run_script ch23_yolo_tracking "scenario:=outdoor1 communication:=basic" \
-        "${ROOT_DIR}/scripts/tests/yolo_tracking_test.py" \
+        "${ROOT_DIR}/scripts/tests/yolo_tracking_test.py --timed" \
         "sleep 20; ros2 run xtdrone_py gimbal_control typhoon_h480 0 & ros2 run xtdrone_py yolo_detection typhoon_h480 0" ;;
     ch24)  # consensus formation with collision avoidance, 9 iris
       run_script ch24_consensus_formation "world:=empty vehicles:=iris*9 ekf:=vision communication:=basic" \

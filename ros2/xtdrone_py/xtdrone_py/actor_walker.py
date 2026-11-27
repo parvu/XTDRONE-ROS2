@@ -12,7 +12,6 @@ cmd_vel_flu from the start.
 """
 import argparse
 import math
-import time
 
 from geometry_msgs.msg import Pose, PoseStamped, Vector3
 from rclpy.node import Node
@@ -36,12 +35,12 @@ class ActorWalker(Node):
             dist = math.dist((x0, y0), (x1, y1))
             if dist < 0.05:
                 continue
-            self.legs.append((x1, y1, min(max(dist / max(t1 - t0, 1.0), 0.2), 2.0), dist))
+            self.legs.append((x1, y1, min(max(dist / max(t1 - t0, 1.0), 0.2), 2.0)))
         self.pub = self.create_publisher(Vector3, f"/{actor}/cmd_motion", 1)
         self.create_subscription(PoseStamped, f"/{self.vehicle}/mavros/local_position/pose",
                                  lambda m: setattr(self, "z", m.pose.position.z), MAVROS_QOS)
         self.create_subscription(Pose, f"/{actor}/pose", lambda m: setattr(self, "pose", m), 10)
-        self.i, self.leg_start = 0, 0.0
+        self.i = 0
         self.create_timer(0.5, self.gate)
         if self.legs:
             self.create_timer(0.05, self.walk)
@@ -55,20 +54,17 @@ class ActorWalker(Node):
         if f"yolo_detection_{self.vehicle}" not in names or f"yolo_human_tracking_{self.vehicle}" not in names:
             return
         self.open = True
-        self.leg_start = time.time()
         print(f"{self.get_name()}: gate open, walking {len(self.legs)} legs", flush=True)
 
     def walk(self):
         if not self.open:
             return
-        x, y, v, dist = self.legs[self.i]
+        x, y, v = self.legs[self.i]
         self.pub.publish(Vector3(x=x, y=y, z=v))
-        # ActorMotion stops within 0.05 m of the goal; the pose bridge is lazy and can lag, so a
-        # leg also ends after its script time + 3 s.
-        if (self.pose is not None and math.dist((self.pose.position.x, self.pose.position.y), (x, y)) < 0.4
-                or time.time() - self.leg_start > dist / v + 3.0):
+        # A leg ends only when the actor is there (ActorMotion stops within 0.05 m of the goal). No
+        # timeout: leaving a leg early, e.g. in a slow simulation, cuts the corner through buildings.
+        if self.pose is not None and math.dist((self.pose.position.x, self.pose.position.y), (x, y)) < 0.4:
             self.i = (self.i + 1) % len(self.legs)
-            self.leg_start = time.time()
 
 
 def main():
